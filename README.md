@@ -1,6 +1,6 @@
 # WBSwitcher
 
-一个 Chrome 扩展，用来在多个 WorkBuddy 网页端账号之间保存和切换登录会话，不需要切换 Chrome 个人资料。
+一个 Chrome 扩展，用来在多个 WorkBuddy 网页端账号之间保存和切换登录会话。
 
 ## 安装
 
