@@ -1,0 +1,310 @@
+const STORE_KEY = 'wbswitcher';
+const DEFAULT_DOMAINS = ['workbuddy.cn', 'cloud.tencent.com', 'tencent.com'];
+
+async function getState() {
+  const data = await chrome.storage.local.get(STORE_KEY);
+  return data[STORE_KEY] || {
+    accounts: [],
+    domains: DEFAULT_DOMAINS.slice(),
+    activeId: null
+  };
+}
+
+async function setState(state) {
+  await chrome.storage.local.set({ [STORE_KEY]: state });
+}
+
+function normalizeDomain(domain) {
+  return (domain || '').replace(/^\./, '').toLowerCase().trim();
+}
+
+function matchesDomain(cookieDomain, domains) {
+  const d = normalizeDomain(cookieDomain);
+  if (!d) return false;
+  return domains.some((base) => {
+    const b = normalizeDomain(base);
+    return b && (d === b || d.endsWith('.' + b));
+  });
+}
+
+function cookieUrl(cookie) {
+  const host = normalizeDomain(cookie.domain);
+  return `https://${host}${cookie.path || '/'}`;
+}
+
+async function setCookie(cookie) {
+  const detail = {
+    url: cookieUrl(cookie),
+    name: cookie.name,
+    value: cookie.value,
+    path: cookie.path || '/',
+    secure: Boolean(cookie.secure),
+    httpOnly: Boolean(cookie.httpOnly)
+  };
+
+  if (!cookie.hostOnly && cookie.domain) detail.domain = cookie.domain;
+  if (cookie.expirationDate && cookie.expirationDate > Date.now() / 1000) {
+    detail.expirationDate = cookie.expirationDate;
+  }
+  if (cookie.sameSite && cookie.sameSite !== 'unspecified') {
+    detail.sameSite = cookie.sameSite;
+  }
+  if (cookie.partitionKey) detail.partitionKey = cookie.partitionKey;
+  if (cookie.storeId) detail.storeId = cookie.storeId;
+
+  try {
+    await chrome.cookies.set(detail);
+  } catch (err) {
+    // 某些 cookie 的 sameSite / partitionKey 组合不被接受，去掉后重试
+    delete detail.sameSite;
+    delete detail.partitionKey;
+    await chrome.cookies.set(detail);
+  }
+}
+
+async function removeCookie(cookie) {
+  const detail = {
+    url: cookieUrl(cookie),
+    name: cookie.name
+  };
+  if (cookie.partitionKey) detail.partitionKey = cookie.partitionKey;
+  if (cookie.storeId) detail.storeId = cookie.storeId;
+  try {
+    await chrome.cookies.remove(detail);
+  } catch (err) {
+    // 分区 cookie 可能需要 URL 带分区信息，忽略无法删除的项
+  }
+}
+
+async function findDomainTabs(domains) {
+  const tabs = await chrome.tabs.query({});
+  return tabs.filter((tab) => {
+    try {
+      const host = new URL(tab.url).hostname.toLowerCase();
+      return domains.some((base) => {
+        const b = normalizeDomain(base);
+        return b && (host === b || host.endsWith('.' + b));
+      });
+    } catch (err) {
+      return false;
+    }
+  });
+}
+
+async function captureStorages(tabs) {
+  const result = [];
+  for (const tab of tabs) {
+    try {
+      const injected = await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: () => {
+          const dump = (storage) => {
+            const out = {};
+            for (let i = 0; i < storage.length; i++) {
+              const key = storage.key(i);
+              out[key] = storage.getItem(key);
+            }
+            return out;
+          };
+          return {
+            origin: location.origin,
+            localStorage: dump(localStorage),
+            sessionStorage: dump(sessionStorage)
+          };
+        }
+      });
+      const value = injected && injected[0] && injected[0].result;
+      if (value) result.push(value);
+    } catch (err) {
+      // 某些页面（如扩展页）不允许注入，跳过
+    }
+  }
+  return result;
+}
+
+async function clearStorages(tabs) {
+  for (const tab of tabs) {
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: () => {
+          try {
+            localStorage.clear();
+            sessionStorage.clear();
+          } catch (err) {}
+        }
+      });
+    } catch (err) {}
+  }
+}
+
+async function applyStorages(storages, tabs) {
+  for (const entry of storages || []) {
+    const tab = tabs.find((item) => {
+      try {
+        return new URL(item.url).origin === entry.origin;
+      } catch (err) {
+        return false;
+      }
+    });
+    if (!tab) continue;
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: (data) => {
+          try {
+            localStorage.clear();
+            sessionStorage.clear();
+          } catch (err) {}
+          for (const [key, value] of Object.entries(data.localStorage || {})) {
+            try { localStorage.setItem(key, value); } catch (err) {}
+          }
+          for (const [key, value] of Object.entries(data.sessionStorage || {})) {
+            try { sessionStorage.setItem(key, value); } catch (err) {}
+          }
+        },
+        args: [entry]
+      });
+    } catch (err) {}
+  }
+}
+
+async function captureAccount(name, state) {
+  const trimmed = (name || '').trim();
+  if (!trimmed) throw new Error('请填写账号名称');
+
+  const allCookies = await chrome.cookies.getAll({});
+  const cookies = allCookies.filter((cookie) =>
+    matchesDomain(cookie.domain, state.domains)
+  );
+  const tabs = await findDomainTabs(state.domains);
+  const storages = await captureStorages(tabs);
+
+  const now = Date.now();
+  const existing = state.accounts.find((account) => account.name === trimmed);
+  const account = {
+    id: existing ? existing.id : `acc_${now}_${Math.random().toString(36).slice(2, 8)}`,
+    name: trimmed,
+    createdAt: existing ? existing.createdAt : now,
+    updatedAt: now,
+    cookies,
+    storages
+  };
+
+  if (existing) {
+    state.accounts = state.accounts.map((item) => (item.id === existing.id ? account : item));
+  } else {
+    state.accounts.push(account);
+  }
+  state.activeId = account.id;
+  await setState(state);
+
+  return {
+    name: account.name,
+    cookieCount: cookies.length,
+    storageCount: storages.length,
+    overwritten: Boolean(existing)
+  };
+}
+
+async function switchAccount(id, state) {
+  const account = state.accounts.find((item) => item.id === id);
+  if (!account) throw new Error('账号不存在');
+
+  const tabs = await findDomainTabs(state.domains);
+
+  // 1. 清掉当前会话
+  const allCookies = await chrome.cookies.getAll({});
+  for (const cookie of allCookies) {
+    if (matchesDomain(cookie.domain, state.domains)) await removeCookie(cookie);
+  }
+  await clearStorages(tabs);
+
+  // 2. 写入目标账号会话
+  for (const cookie of account.cookies || []) await setCookie(cookie);
+  await applyStorages(account.storages || [], tabs);
+
+  // 3. 刷新页面让新会话生效
+  for (const tab of tabs) {
+    try { await chrome.tabs.reload(tab.id); } catch (err) {}
+  }
+
+  state.activeId = account.id;
+  await setState(state);
+  return { name: account.name, reloaded: tabs.length };
+}
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  (async () => {
+    try {
+      const state = await getState();
+      switch (message.type) {
+        case 'getState': {
+          sendResponse({ ok: true, state });
+          break;
+        }
+        case 'saveAccount': {
+          const result = await captureAccount(message.name, state);
+          sendResponse({ ok: true, result });
+          break;
+        }
+        case 'switchAccount': {
+          const result = await switchAccount(message.id, state);
+          sendResponse({ ok: true, result });
+          break;
+        }
+        case 'deleteAccount': {
+          state.accounts = state.accounts.filter((item) => item.id !== message.id);
+          if (state.activeId === message.id) state.activeId = null;
+          await setState(state);
+          sendResponse({ ok: true });
+          break;
+        }
+        case 'renameAccount': {
+          const account = state.accounts.find((item) => item.id === message.id);
+          if (!account) throw new Error('账号不存在');
+          const next = (message.name || '').trim();
+          if (!next) throw new Error('请填写账号名称');
+          account.name = next;
+          account.updatedAt = Date.now();
+          await setState(state);
+          sendResponse({ ok: true });
+          break;
+        }
+        case 'setDomains': {
+          const domains = (message.domains || '')
+            .split(/[\n,，\s]+/)
+            .map((item) => normalizeDomain(item))
+            .filter(Boolean);
+          if (!domains.length) throw new Error('至少填写一个域名');
+          state.domains = Array.from(new Set(domains));
+          await setState(state);
+          sendResponse({ ok: true, domains: state.domains });
+          break;
+        }
+        case 'importData': {
+          const incoming = message.data;
+          if (!incoming || !Array.isArray(incoming.accounts)) throw new Error('文件格式不正确');
+          const accounts = incoming.accounts.filter((item) => item && item.id && item.name);
+          if (!accounts.length) throw new Error('文件中没有可用账号');
+          state.accounts = accounts;
+          if (Array.isArray(incoming.domains) && incoming.domains.length) {
+            state.domains = incoming.domains.map(normalizeDomain).filter(Boolean);
+          }
+          state.activeId = accounts.some((item) => item.id === incoming.activeId)
+            ? incoming.activeId
+            : null;
+          await setState(state);
+          sendResponse({ ok: true, count: accounts.length });
+          break;
+        }
+        default: {
+          sendResponse({ ok: false, error: '未知操作' });
+        }
+      }
+    } catch (err) {
+      sendResponse({ ok: false, error: err && err.message ? err.message : String(err) });
+    }
+  })();
+  return true;
+});
