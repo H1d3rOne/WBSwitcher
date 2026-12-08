@@ -39,6 +39,12 @@ function render() {
   list.innerHTML = '';
   $('#accountCount').textContent = String(state.accounts.length);
   $('#domains').value = state.domains.join('\n');
+  const auto = state.autoRefresh || {};
+  $('#autoRefreshEnabled').checked = Boolean(auto.enabled);
+  $('#autoRefreshInterval').value = String(auto.intervalMinutes || 360);
+  $('#autoRefreshStatus').textContent = auto.lastRunAt
+    ? `上次自动刷新：${formatTime(auto.lastRunAt)}${auto.running ? '（进行中）' : ''}`
+    : '尚未自动刷新过';
 
   if (!state.accounts.length) {
     const empty = document.createElement('div');
@@ -213,6 +219,39 @@ $('#saveDomains').addEventListener('click', async (event) => {
       return;
     }
     toast(`已设置 ${response.domains.length} 个域名`);
+    await refresh();
+  });
+});
+
+$('#saveAutoRefresh').addEventListener('click', async (event) => {
+  await withBusy(event.currentTarget, async () => {
+    const response = await send({
+      type: 'setAutoRefresh',
+      enabled: $('#autoRefreshEnabled').checked,
+      intervalMinutes: Number($('#autoRefreshInterval').value)
+    });
+    if (!response.ok) {
+      toast(response.error, true);
+      return;
+    }
+    toast('自动刷新设置已保存');
+    await refresh();
+  });
+});
+
+$('#runAutoRefreshNow').addEventListener('click', async (event) => {
+  await withBusy(event.currentTarget, async () => {
+    const response = await send({ type: 'runAutoRefreshNow' });
+    if (!response.ok) {
+      toast(response.error, true);
+      return;
+    }
+    const { refreshed, skipped } = response.result;
+    if (skipped) {
+      toast('已跳过：正在使用网页版或没有可刷新的账号', true);
+    } else {
+      toast(`已刷新 ${refreshed.length} 个账号`);
+    }
     await refresh();
   });
 });

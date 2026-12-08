@@ -42,6 +42,19 @@
     <p class="hint">需要保存会话的域名，一行一个。默认已包含 WorkBuddy 与腾讯登录相关域名。</p>
     <textarea id="domains" rows="4" spellcheck="false"></textarea>
     <button id="saveDomains" class="secondary">保存域名设置</button>
+
+    <div class="divider"></div>
+
+    <label class="checkbox-row">
+      <input id="autoRefreshEnabled" type="checkbox">
+      <span>自动刷新会话</span>
+    </label>
+    <p class="hint">仅在未打开 WorkBuddy 网页时运行，避免打断你正在使用的账号。</p>
+    <label for="autoRefreshInterval">刷新间隔（分钟）</label>
+    <input id="autoRefreshInterval" type="number" min="15" step="15" value="360">
+    <button id="saveAutoRefresh" class="secondary full">保存自动刷新设置</button>
+    <button id="runAutoRefreshNow" class="secondary full">立即刷新全部会话</button>
+    <p id="autoRefreshStatus" class="hint"></p>
   </details>
 
   <div class="footer">

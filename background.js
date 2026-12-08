@@ -1,13 +1,22 @@
 const STORE_KEY = 'wbswitcher';
 const DEFAULT_DOMAINS = ['workbuddy.cn', 'cloud.tencent.com', 'tencent.com'];
 const PERSIST_SECONDS = 365 * 24 * 60 * 60;
+const AUTO_REFRESH_ALARM = 'wbswitcher-auto-refresh';
+const DEFAULT_AUTO_REFRESH = {
+  enabled: true,
+  intervalMinutes: 360,
+  lastRunAt: null,
+  running: false
+};
 
 async function getState() {
   const data = await chrome.storage.local.get(STORE_KEY);
-  return data[STORE_KEY] || {
-    accounts: [],
-    domains: DEFAULT_DOMAINS.slice(),
-    activeId: null
+  const stored = data[STORE_KEY] || {};
+  return {
+    accounts: stored.accounts || [],
+    domains: stored.domains || DEFAULT_DOMAINS.slice(),
+    activeId: stored.activeId || null,
+    autoRefresh: { ...DEFAULT_AUTO_REFRESH, ...(stored.autoRefresh || {}) }
   };
 }
 
@@ -303,9 +312,76 @@ async function updateActiveAccount(state) {
   };
 }
 
+async function ensureAlarm() {
+  const state = await getState();
+  if (!state.autoRefresh.enabled) {
+    await chrome.alarms.clear(AUTO_REFRESH_ALARM);
+    return;
+  }
+  const period = Math.max(15, Number(state.autoRefresh.intervalMinutes) || 360);
+  const existing = await chrome.alarms.get(AUTO_REFRESH_ALARM);
+  if (!existing || Math.abs(existing.periodInMinutes - period) > 0.5) {
+    await chrome.alarms.create(AUTO_REFRESH_ALARM, {
+      delayInMinutes: Math.min(5, period),
+      periodInMinutes: period
+    });
+  }
+}
+
+async function runAutoRefresh() {
+  const state = await getState();
+  if (!state.autoRefresh.enabled || state.autoRefresh.running || !state.accounts.length) {
+    return { refreshed: [], skipped: true };
+  }
+
+  // 用户正在使用网页版时不切换会话，避免被踢下线
+  const openTabs = await findDomainTabs(state.domains);
+  if (openTabs.length) return { refreshed: [], skipped: true };
+
+  state.autoRefresh.running = true;
+  await setState(state);
+
+  const originalActiveId = state.activeId;
+  const refreshed = [];
+  try {
+    for (const account of [...state.accounts]) {
+      await switchAccount(account.id, state);
+      const tab = await chrome.tabs.create({
+        url: 'https://www.workbuddy.cn/app',
+        active: false
+      });
+      await new Promise((resolve) => setTimeout(resolve, 4000));
+      const live = await captureLiveSession(state);
+      if (live.cookies.length || live.storages.length) {
+        account.cookies = live.cookies;
+        account.storages = live.storages;
+        account.updatedAt = Date.now();
+        refreshed.push(account.name);
+      }
+      try { await chrome.tabs.remove(tab.id); } catch (err) {}
+    }
+
+    if (originalActiveId && state.accounts.some((item) => item.id === originalActiveId)) {
+      await switchAccount(originalActiveId, state);
+    }
+    state.autoRefresh.lastRunAt = Date.now();
+  } finally {
+    state.autoRefresh.running = false;
+    await setState(state);
+  }
+  return { refreshed, skipped: false };
+}
+
+chrome.runtime.onInstalled.addListener(ensureAlarm);
+chrome.runtime.onStartup.addListener(ensureAlarm);
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === AUTO_REFRESH_ALARM) runAutoRefresh().catch(() => {});
+});
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   (async () => {
     try {
+      await ensureAlarm();
       const state = await getState();
       switch (message.type) {
         case 'getState': {
@@ -329,6 +405,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
         case 'updateActiveAccount': {
           const result = await updateActiveAccount(state);
+          sendResponse({ ok: true, result });
+          break;
+        }
+        case 'setAutoRefresh': {
+          state.autoRefresh.enabled = Boolean(message.enabled);
+          state.autoRefresh.intervalMinutes = Math.max(
+            15,
+            Number(message.intervalMinutes) || 360
+          );
+          await setState(state);
+          await ensureAlarm();
+          sendResponse({ ok: true, autoRefresh: state.autoRefresh });
+          break;
+        }
+        case 'runAutoRefreshNow': {
+          const result = await runAutoRefresh();
           sendResponse({ ok: true, result });
           break;
         }
