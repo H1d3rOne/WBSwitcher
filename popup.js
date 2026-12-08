@@ -71,6 +71,12 @@ function render() {
     const actions = document.createElement('div');
     actions.className = 'account-actions';
 
+    const refreshBtn = document.createElement('button');
+    refreshBtn.className = 'mini-btn';
+    refreshBtn.textContent = '刷新';
+    refreshBtn.title = '切到该账号并重新保存最新登录态';
+    refreshBtn.addEventListener('click', () => withBusy(refreshBtn, () => doRefresh(account)));
+
     const switchBtn = document.createElement('button');
     switchBtn.className = 'mini-btn switch';
     switchBtn.textContent = '切换';
@@ -86,6 +92,7 @@ function render() {
     deleteBtn.textContent = '删除';
     deleteBtn.addEventListener('click', () => doDelete(account));
 
+    actions.appendChild(refreshBtn);
     actions.appendChild(switchBtn);
     actions.appendChild(renameBtn);
     actions.appendChild(deleteBtn);
@@ -138,6 +145,30 @@ async function doSwitch(account) {
   await refresh();
 }
 
+async function doRefresh(account) {
+  const response = await send({ type: 'refreshAccount', id: account.id });
+  if (!response.ok) {
+    toast(response.error, true);
+    return;
+  }
+  const { name, cookieCount, storageCount } = response.result;
+  toast(`已刷新「${name}」：${cookieCount} 条 Cookie，${storageCount} 个页面数据`);
+  await refresh();
+}
+
+async function doUpdateActive(button) {
+  await withBusy(button, async () => {
+    const response = await send({ type: 'updateActiveAccount' });
+    if (!response.ok) {
+      toast(response.error, true);
+      return;
+    }
+    const { name, cookieCount, storageCount } = response.result;
+    toast(`已更新「${name}」：${cookieCount} 条 Cookie，${storageCount} 个页面数据`);
+    await refresh();
+  });
+}
+
 async function doRename(account) {
   const next = window.prompt('新的账号名称', account.name);
   if (next === null) return;
@@ -162,6 +193,8 @@ async function doDelete(account) {
 }
 
 $('#saveBtn').addEventListener('click', (event) => doSave(event.currentTarget));
+
+$('#updateActiveBtn').addEventListener('click', (event) => doUpdateActive(event.currentTarget));
 
 $('#accountName').addEventListener('keydown', (event) => {
   if (event.key === 'Enter') doSave($('#saveBtn'));

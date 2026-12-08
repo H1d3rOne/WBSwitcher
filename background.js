@@ -1,5 +1,6 @@
 const STORE_KEY = 'wbswitcher';
 const DEFAULT_DOMAINS = ['workbuddy.cn', 'cloud.tencent.com', 'tencent.com'];
+const PERSIST_SECONDS = 365 * 24 * 60 * 60;
 
 async function getState() {
   const data = await chrome.storage.local.get(STORE_KEY);
@@ -45,6 +46,9 @@ async function setCookie(cookie) {
   if (!cookie.hostOnly && cookie.domain) detail.domain = cookie.domain;
   if (cookie.expirationDate && cookie.expirationDate > Date.now() / 1000) {
     detail.expirationDate = cookie.expirationDate;
+  } else {
+    // 会话型 Cookie 还原后也给它一个长期有效期，避免重启 Chrome 后丢失
+    detail.expirationDate = Math.floor(Date.now() / 1000) + PERSIST_SECONDS;
   }
   if (cookie.sameSite && cookie.sameSite !== 'unspecified') {
     detail.sameSite = cookie.sameSite;
@@ -234,6 +238,71 @@ async function switchAccount(id, state) {
   return { name: account.name, reloaded: tabs.length };
 }
 
+async function captureLiveSession(state) {
+  const allCookies = await chrome.cookies.getAll({});
+  const cookies = allCookies.filter((cookie) =>
+    matchesDomain(cookie.domain, state.domains)
+  );
+  const tabs = await findDomainTabs(state.domains);
+  const storages = await captureStorages(tabs);
+  return { cookies, storages, tabs };
+}
+
+async function refreshAccount(id, state) {
+  const account = state.accounts.find((item) => item.id === id);
+  if (!account) throw new Error('账号不存在');
+
+  const result = await switchAccount(id, state);
+  const tabs = await findDomainTabs(state.domains);
+
+  // 没有打开的页面时新开一个；有页面时等它把令牌刷新完
+  if (!tabs.length) {
+    await chrome.tabs.create({ url: 'https://www.workbuddy.cn/app' });
+    await new Promise((resolve) => setTimeout(resolve, 4000));
+  } else {
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+  }
+
+  const live = await captureLiveSession(state);
+  if (!live.cookies.length && !live.storages.length) {
+    throw new Error('没有读取到登录数据，请确认页面已登录后再试');
+  }
+
+  account.cookies = live.cookies;
+  account.storages = live.storages;
+  account.updatedAt = Date.now();
+  await setState(state);
+
+  return {
+    name: account.name,
+    cookieCount: live.cookies.length,
+    storageCount: live.storages.length,
+    openedTab: result.reloaded === 0
+  };
+}
+
+async function updateActiveAccount(state) {
+  if (!state.activeId) throw new Error('当前没有选中的账号');
+  const account = state.accounts.find((item) => item.id === state.activeId);
+  if (!account) throw new Error('当前账号不存在');
+
+  const live = await captureLiveSession(state);
+  if (!live.cookies.length && !live.storages.length) {
+    throw new Error('没有读取到登录数据，请先打开并登录 WorkBuddy 网页版');
+  }
+
+  account.cookies = live.cookies;
+  account.storages = live.storages;
+  account.updatedAt = Date.now();
+  await setState(state);
+
+  return {
+    name: account.name,
+    cookieCount: live.cookies.length,
+    storageCount: live.storages.length
+  };
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   (async () => {
     try {
@@ -250,6 +319,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
         case 'switchAccount': {
           const result = await switchAccount(message.id, state);
+          sendResponse({ ok: true, result });
+          break;
+        }
+        case 'refreshAccount': {
+          const result = await refreshAccount(message.id, state);
+          sendResponse({ ok: true, result });
+          break;
+        }
+        case 'updateActiveAccount': {
+          const result = await updateActiveAccount(state);
           sendResponse({ ok: true, result });
           break;
         }

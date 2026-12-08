@@ -157,6 +157,10 @@ button {
   font-size: 12px;
 }
 
+.secondary.full {
+  width: 100%;
+}
+
 .secondary:hover {
   background: #f6f8fa;
 }
@@ -230,7 +234,7 @@ button {
 }
 
 .mini-btn {
-  padding: 5px 9px;
+  padding: 5px 7px;
   border: 1px solid #e5e7eb;
   border-radius: 6px;
   background: #fff;
