@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "WBSwitcher",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "保存并在多个 WorkBuddy 网页端账号会话之间快速切换",
   "permissions": [
     "cookies",
